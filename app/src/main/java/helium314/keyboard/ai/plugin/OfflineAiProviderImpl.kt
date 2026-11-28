@@ -95,6 +95,13 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
         LlamaNative.nativeCancel()
     }
 
+    /**
+     * Numbers of the last generation, for a speed display: "prompt N tokens N ms (...), generated N tokens
+     * N ms (...), template yes|no, cores 7,4,5,6 of 4,5,6,7". Only numbers, never text. Not in the
+     * interface (version 1): the keyboard calls it by name if it exists.
+     */
+    fun lastStats(): String = LlamaNative.nativeLastStats()
+
     override fun unloadModel() {
         // stops a running generation, then frees the model
         LlamaNative.nativeCancel()

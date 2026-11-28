@@ -27,14 +27,16 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DCMAKE_BUILD_TYPE=Release",
-                        // one C++ runtime for all libraries: exceptions of llama.cpp are caught in the bridge
+                        // one C++ runtime for all libraries: exceptions of llama.cpp are caught in the bridge (leantype_llama.cpp)
                         "-DANDROID_STL=c++_shared",
                         "-DBUILD_SHARED_LIBS=ON",
                         // one CPU backend per processor generation, the best one is chosen at runtime
                         "-DGGML_NATIVE=OFF",
                         "-DGGML_BACKEND_DL=ON",
                         "-DGGML_CPU_ALL_VARIANTS=ON",
-                        "-DGGML_LLAMAFILE=OFF"
+                        "-DGGML_LLAMAFILE=OFF",
+                        // 16 KB memory pages (Android 15+ devices)
+                        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
             }
         }
     }

@@ -21,6 +21,7 @@
 #include "common.h"
 #include "ggml-cpu.h"
 #include "llama.h"
+#include "log.h"
 #include "sampling.h"
 
 #ifdef __ANDROID__
@@ -198,6 +199,8 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeInit(JNIEnv * env, jclass, j
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_backend_ready) return;
     llama_log_set(log_callback, nullptr);
+    // llama.cpp's common code logs e.g. unparsed model output; it would go to stderr, never let it log anything
+    common_log_pause(common_log_main());
     const char * dir = env->GetStringUTFChars(jlib_dir, nullptr);
     // the CPU backend comes in variants for different processors, the best one for this phone is chosen
     if (dir != nullptr && dir[0] != '\0') ggml_backend_load_all_from_path(dir);
@@ -208,9 +211,7 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeInit(JNIEnv * env, jclass, j
     LOGI("backend ready (%zu devices): %s", ggml_backend_dev_count(), llama_print_system_info());
 }
 
-JNIEXPORT jboolean JNICALL
-Java_helium314_keyboard_ai_plugin_LlamaNative_nativeLoad(JNIEnv * env, jclass, jstring jpath, jint fd, jint n_ctx,
-                                                         jint n_threads, jboolean use_mmap) {
+static jboolean load_impl(JNIEnv * env, jstring jpath, jint fd, jint n_ctx, jint n_threads, jboolean use_mmap) {
     std::lock_guard<std::mutex> lock(g_mutex);
     unload_locked();
     g_error.clear();
@@ -280,9 +281,8 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeLoad(JNIEnv * env, jclass, j
     return JNI_TRUE;
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
-        JNIEnv * env, jclass, jbyteArray jprompt, jbyteArray jsystem, jbyteArray juser, jboolean thinking,
+static jbyteArray generate_impl(
+        JNIEnv * env, jbyteArray jprompt, jbyteArray jsystem, jbyteArray juser, jboolean thinking,
         jint max_tokens, jfloat temperature, jfloat top_p, jint top_k, jfloat min_p, jobjectArray jstops) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_error.clear();
@@ -305,6 +305,7 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
             env->DeleteLocalRef(stop);
         }
     }
+    const std::vector<std::string> plain_stops = stops;
 
     // the prompt: chat messages in the chat format of the model if it has one, otherwise the plain prompt
     std::vector<llama_token> tokens;
@@ -338,12 +339,15 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
                 const auto part_tokens = common_tokenize(vocab, part.text, i == 0, !part.is_input);
                 tokens.insert(tokens.end(), part_tokens.begin(), part_tokens.end());
             }
-            for (const auto & stop : session->additional_stops()) stops.push_back(stop);
+            // the stops of the plain prompt ("\nInput:", ...) don't apply here: they could cut the user's text
+            // or the thoughts; only the stops the chat format needs
+            stops = session->additional_stops();
             used_template = !tokens.empty();
         } catch (const std::exception & e) {
             LOGW("chat template failed, using the plain prompt: %s", e.what());
             tokens.clear();
             session.reset();
+            stops = plain_stops;
         }
     }
     if (!used_template) {
@@ -421,12 +425,16 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
 
     // the answer without the thoughts; the plain text as before if the chat format can't parse it
     bool thinking_unfinished = false;
-    if (session && !stopped && g_error.empty()) {
+    if (session && g_error.empty()) {
         try {
             const common_chat_msg & msg = session->finish(chat_output);
             g_reasoning = msg.reasoning_content;
             if (!msg.content.empty()) {
                 output = msg.content;
+                for (const auto & stop : stops) {
+                    const size_t found = output.find(stop);
+                    if (found != std::string::npos) output.resize(found);
+                }
             } else if (!g_reasoning.empty()) {
                 // it was still thinking when the tokens ran out
                 g_error = "the model was still thinking after " + std::to_string(n_generated) +
@@ -436,6 +444,8 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
         } catch (const std::exception & e) {
             LOGW("chat output not parsed, using the plain text: %s", e.what());
         }
+        output.resize(output.size() - incomplete_utf8_tail(output));
+        g_reasoning.resize(g_reasoning.size() - incomplete_utf8_tail(g_reasoning));
     }
 
     char stats[320];
@@ -477,6 +487,48 @@ JNIEXPORT jstring JNICALL
 Java_helium314_keyboard_ai_plugin_LlamaNative_nativeLastStats(JNIEnv * env, jclass) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return env->NewStringUTF(g_stats.c_str());
+}
+
+
+static std::string ascii_only(const char * text) {
+    std::string out;
+    for (const char * c = text; *c != '\0' && out.size() < 160; c++) out += (*c >= 32 && *c < 127) ? *c : '?';
+    return out;
+}
+
+// every exception is caught here: the plugin runs in the keyboard's process, an uncaught one would end the keyboard
+
+JNIEXPORT jboolean JNICALL
+Java_helium314_keyboard_ai_plugin_LlamaNative_nativeLoad(JNIEnv * env, jclass, jstring jpath, jint fd, jint n_ctx,
+                                                         jint n_threads, jboolean use_mmap) {
+    try {
+        return load_impl(env, jpath, fd, n_ctx, n_threads, use_mmap);
+    } catch (const std::exception & e) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_error = "error loading the model: " + ascii_only(e.what());
+        unload_locked();
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_error = "error loading the model";
+        unload_locked();
+    }
+    return JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
+        JNIEnv * env, jclass, jbyteArray jprompt, jbyteArray jsystem, jbyteArray juser, jboolean thinking,
+        jint max_tokens, jfloat temperature, jfloat top_p, jint top_k, jfloat min_p, jobjectArray jstops) {
+    try {
+        return generate_impl(env, jprompt, jsystem, juser, thinking, max_tokens, temperature, top_p, top_k, min_p, jstops);
+    } catch (const std::exception & e) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_error = "error generating: " + ascii_only(e.what());
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_error = "error generating";
+    }
+    return nullptr;
 }
 
 } // extern "C"

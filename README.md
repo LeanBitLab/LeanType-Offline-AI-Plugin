@@ -48,9 +48,11 @@ At runtime, LeanType loads this plugin dynamically via `OfflineAiLoader` and `Pl
 
 ## 🏗️ Building From Source
 
-To compile the release APKs from source:
+To compile the release APKs from source (llama.cpp is a git submodule; the build downloads the KleidiAI kernels):
 
 ```bash
+git clone --recursive <this repository>
+# or in an existing clone: git submodule update --init --recursive
 ./gradlew assembleRelease
 ```
 
