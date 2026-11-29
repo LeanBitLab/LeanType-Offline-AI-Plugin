@@ -256,7 +256,15 @@ static jboolean load_impl(JNIEnv * env, jstring jpath, jint fd, jint n_ctx, jint
     ctx_params.n_ctx = n_ctx > 0 ? static_cast<uint32_t>(n_ctx) : 4096;
     ctx_params.n_batch = static_cast<uint32_t>(g_n_batch);
     ctx_params.n_ubatch = static_cast<uint32_t>(g_n_batch);
-    ctx_params.n_threads = n_threads > 0 ? n_threads : 4;
+    // at most the cores the process may use: more threads only wait for each other
+    int cores = 0;
+    {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(getpid(), sizeof(allowed), &allowed) == 0) cores = CPU_COUNT(&allowed);
+    }
+    if (cores <= 0) cores = 8;
+    ctx_params.n_threads = std::max(1, std::min(n_threads > 0 ? (int) n_threads : 4, cores));
     ctx_params.n_threads_batch = ctx_params.n_threads;
     // flash attention measured with Gemma 4 E2B: not faster on the CPU (14.8 instead of 15.8 tokens/s)
     ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -345,8 +353,9 @@ static jbyteArray generate_impl(
             // or the thoughts; only the stops the chat format needs
             stops = session->additional_stops();
             used_template = !tokens.empty();
-        } catch (const std::exception & e) {
-            LOGW("chat template failed, using the plain prompt: %s", e.what());
+        } catch (const std::exception &) {
+            // not the message: it can contain parts of the messages, i.e. the user's text
+            LOGW("chat template failed, using the plain prompt");
             tokens.clear();
             session.reset();
             stops = plain_stops;
@@ -443,8 +452,9 @@ static jbyteArray generate_impl(
                           " tokens: allow longer answers or switch thinking off";
                 thinking_unfinished = true;
             }
-        } catch (const std::exception & e) {
-            LOGW("chat output not parsed, using the plain text: %s", e.what());
+        } catch (const std::exception &) {
+            // not the message: it can contain parts of the generated text
+            LOGW("chat output not parsed, using the plain text");
         }
         output.resize(output.size() - incomplete_utf8_tail(output));
         g_reasoning.resize(g_reasoning.size() - incomplete_utf8_tail(g_reasoning));
@@ -476,7 +486,11 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeUnload(JNIEnv *, jclass) {
 JNIEXPORT jstring JNICALL
 Java_helium314_keyboard_ai_plugin_LlamaNative_nativeLastError(JNIEnv * env, jclass) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return env->NewStringUTF(g_error.c_str());
+    // printable ASCII only: the text can come from llama.cpp's log, i.e. from the model file, and
+    // NewStringUTF needs valid modified UTF-8
+    std::string error;
+    for (const char c : g_error) error += (c >= 32 && c < 127) ? c : '?';
+    return env->NewStringUTF(error.c_str());
 }
 
 JNIEXPORT jbyteArray JNICALL
