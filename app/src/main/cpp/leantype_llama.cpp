@@ -114,7 +114,9 @@ std::string g_cores; // which cores compute, for the stats: "7,4,5,6 of 0-7"
 std::vector<int> fast_cores(int n, std::string & desc) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+    // the cores of the process (its main thread), not of this thread: ggml pins the thread that creates a
+    // pool to that pool's cores, so a later pool for more threads would only get those cores
+    if (sched_getaffinity(getpid(), sizeof(allowed), &allowed) != 0) return {};
     std::vector<std::pair<long, int>> cpus; // max kHz, cpu
     std::string allowed_list;
     for (int i = 0; i < CPU_SETSIZE && i < GGML_MAX_N_THREADS; i++) {
