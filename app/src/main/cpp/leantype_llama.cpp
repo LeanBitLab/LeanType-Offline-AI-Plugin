@@ -537,12 +537,10 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
         jint max_tokens, jfloat temperature, jfloat top_p, jint top_k, jfloat min_p, jobjectArray jstops) {
     try {
         return generate_impl(env, jprompt, jsystem, juser, thinking, max_tokens, temperature, top_p, top_k, min_p, jstops);
-    } catch (const std::exception & e) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_error = "error generating: " + ascii_only(e.what());
     } catch (...) {
+        // not the message: it can contain generated text (e.g. grammar errors)
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_error = "error generating";
+        g_error = "error generating (exception)";
     }
     return nullptr;
 }
