@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.ai.plugin
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import helium314.keyboard.latin.ai.IOfflineAiProvider
+import java.io.File
 
 /**
  * Offline AI with llama.cpp (see [LlamaNative]).
@@ -63,9 +65,13 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
             }
             val start = System.currentTimeMillis()
             // read completely: the first answer comes faster and the weights are repacked for the CPU;
-            // mapped if that fails (e.g. not enough memory), then the system reads the file when needed
-            var ok = LlamaNative.nativeLoad(path, fd, contextSize, nThreads, false)
-            if (!ok) {
+            // mapped if it doesn't fit or that fails, then the system reads the file when needed. Checked
+            // before: Android kills the keyboard when memory runs out, loading doesn't get to fail.
+            val size = modelFile?.statSize ?: File(path).length()
+            val fits = fitsInMemory(context, size)
+            if (!fits) Log.i(TAG, "not enough free memory to read the model, mapping the file")
+            var ok = LlamaNative.nativeLoad(path, fd, contextSize, nThreads, !fits)
+            if (!ok && fits) {
                 Log.w(TAG, "reading the model failed (${LlamaNative.nativeLastError()}), mapping the file instead")
                 ok = LlamaNative.nativeLoad(path, fd, contextSize, nThreads, true)
             }
@@ -123,7 +129,6 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
     }
 
     override fun generate(prompt: String, params: Map<String, Any>?): String {
-        if (!loaded) throw IllegalStateException("Model not loaded in AI plugin")
         val temperature = (params?.get("temperature") as? Number)?.toFloat() ?: 0.2f
         val topP = (params?.get("top_p") as? Number)?.toFloat() ?: 0.95f
         val topK = (params?.get("top_k") as? Number)?.toInt() ?: 40
@@ -137,18 +142,26 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
         val stops = (params?.get("stop") as? List<*>)?.filterIsInstance<String>() ?: DEFAULT_STOPS
 
         var reasoning = ""
+        var stats = ""
+        var error = ""
+        // the check and the last stats and error belong to this generation: nothing may come in between
         val result = synchronized(lock) {
+            if (!loaded) throw IllegalStateException("Model not loaded in AI plugin")
             LlamaNative.nativeGenerate(
                 prompt.toByteArray(Charsets.UTF_8),
                 system?.toByteArray(Charsets.UTF_8),
                 user?.toByteArray(Charsets.UTF_8),
                 thinking, maxTokens, temperature, topP, topK, minP,
                 stops.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray()
-            ).also { if (showThinking) reasoning = String(LlamaNative.nativeLastReasoning(), Charsets.UTF_8).trim() }
+            ).also {
+                if (showThinking) reasoning = String(LlamaNative.nativeLastReasoning(), Charsets.UTF_8).trim()
+                stats = LlamaNative.nativeLastStats()
+                if (it == null) error = LlamaNative.nativeLastError()
+            }
         }
         // only numbers: the texts are private
-        Log.i(TAG, LlamaNative.nativeLastStats())
-        if (result == null) throw RuntimeException("Inference error: ${LlamaNative.nativeLastError()}")
+        Log.i(TAG, stats)
+        if (result == null) throw RuntimeException("Inference error: $error")
         val text = String(result, Charsets.UTF_8).trim()
         // a broken model or computation gives only unused control tokens: never insert those into the text
         if (text.isNotEmpty() && CONTROL_TOKENS_ONLY.matches(text))
@@ -175,6 +188,13 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
         val tokensNeeded = maxOf(512, (text.length / 2.5).toInt() + 128)
         val out = generate(prompt, mapOf("temperature" to 0.2, "max_tokens" to tokensNeeded, "chat_system" to system, "chat_user" to user))
         return cleanOutput(out)
+    }
+
+    /** shortcut: file size plus a fixed margin for context and app; estimate from the model's layout if too coarse */
+    private fun fitsInMemory(context: Context, modelBytes: Long): Boolean {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+        val info = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+        return modelBytes + 512L * 1024 * 1024 < info.availMem
     }
 
     private fun cleanOutput(text: String): String {

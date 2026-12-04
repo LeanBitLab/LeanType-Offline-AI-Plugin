@@ -207,7 +207,7 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeInit(JNIEnv * env, jclass, j
     // the CPU backend comes in variants for different processors, the best one for this phone is chosen
     if (dir != nullptr && dir[0] != '\0') ggml_backend_load_all_from_path(dir);
     else ggml_backend_load_all();
-    env->ReleaseStringUTFChars(jlib_dir, dir);
+    if (dir != nullptr) env->ReleaseStringUTFChars(jlib_dir, dir);
     llama_backend_init();
     g_backend_ready = true;
     LOGI("backend ready (%zu devices): %s", ggml_backend_dev_count(), llama_print_system_info());
@@ -227,6 +227,8 @@ static jboolean load_impl(JNIEnv * env, jstring jpath, jint fd, jint n_ctx, jint
     }
     model_params.n_gpu_layers = 0;
     model_params.load_mode = use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    // repacked weights are a copy in memory, which a mapped model is meant to avoid
+    model_params.use_extra_bufts = !use_mmap;
     if (fd >= 0) {
         // a document picked by the user: read through the descriptor we got for it, the app may not
         // be allowed to open the file by its path
@@ -242,6 +244,10 @@ static jboolean load_impl(JNIEnv * env, jstring jpath, jint fd, jint n_ctx, jint
         g_model = llama_model_load_from_file_ptr(g_model_file, model_params);
     } else {
         const char * path = env->GetStringUTFChars(jpath, nullptr);
+        if (path == nullptr) {
+            g_error = "the model path can't be read";
+            return JNI_FALSE;
+        }
         g_model = llama_model_load_from_file(path, model_params);
         env->ReleaseStringUTFChars(jpath, path);
     }
@@ -389,8 +395,10 @@ static jbyteArray generate_impl(
     sampling.top_k = top_k;
     sampling.min_p = min_p;
     if (session) session->apply_sampling(sampling);
-    common_sampler * sampler = common_sampler_init(g_model, sampling);
-    if (sampler == nullptr) {
+    // freed also when the generation throws
+    const std::unique_ptr<common_sampler, decltype(&common_sampler_free)> sampler(
+            common_sampler_init(g_model, sampling), &common_sampler_free);
+    if (!sampler) {
         g_error = "sampler could not be created";
         return nullptr;
     }
@@ -405,8 +413,8 @@ static jbyteArray generate_impl(
     bool stopped = false;
     while (n_generated < n_predict && !stopped) {
         if (g_cancel.load()) { g_error = "cancelled"; break; }
-        const llama_token token = common_sampler_sample(sampler, g_ctx, -1);
-        common_sampler_accept(sampler, token, true);
+        const llama_token token = common_sampler_sample(sampler.get(), g_ctx, -1);
+        common_sampler_accept(sampler.get(), token, true);
         if (llama_vocab_is_eog(vocab, token)) break;
         n_generated++;
         output += common_token_to_piece(g_ctx, token, false);
@@ -431,7 +439,6 @@ static jbyteArray generate_impl(
         }
     }
     const double gen_ms = ms_since(gen_start);
-    common_sampler_free(sampler);
     output.resize(output.size() - incomplete_utf8_tail(output));
 
     // the answer without the thoughts; the plain text as before if the chat format can't parse it
