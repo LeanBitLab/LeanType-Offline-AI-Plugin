@@ -166,7 +166,8 @@ class OfflineAiProviderImpl : IOfflineAiProvider {
         // a broken model or computation gives only unused control tokens: never insert those into the text
         if (text.isNotEmpty() && CONTROL_TOKENS_ONLY.matches(text))
             throw RuntimeException("Inference error: the model produced only control tokens (model file or engine problem)")
-        return if (reasoning.isEmpty()) text else "<think>\n$reasoning\n</think>\n\n$text"
+        // thoughts alone are not an answer
+        return if (reasoning.isEmpty() || text.isEmpty()) text else "<think>\n$reasoning\n</think>\n\n$text"
     }
 
     override fun proofread(text: String, instruction: String?): String {
