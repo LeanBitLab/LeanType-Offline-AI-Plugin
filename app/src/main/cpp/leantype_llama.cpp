@@ -22,6 +22,7 @@
 #include "ggml-cpu.h"
 #include "llama.h"
 #include "log.h"
+#include "ngram-map.h"
 #include "sampling.h"
 
 #ifdef __ANDROID__
@@ -42,6 +43,7 @@ llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
 common_chat_templates_ptr g_templates;
 int g_n_batch = 512;
+bool g_can_rewind = false; // the model can take back its last tokens (recurrent and hybrid models can't)
 std::atomic<bool> g_cancel{false};
 std::string g_error;
 std::string g_stats;
@@ -283,6 +285,8 @@ static jboolean load_impl(JNIEnv * env, jstring jpath, jint fd, jint n_ctx, jint
         return JNI_FALSE;
     }
     attach_fast_threads(ctx_params.n_threads);
+    g_cancel.store(false); // left over from unloading, it would stop the check
+    g_can_rewind = common_context_can_seq_rm(g_ctx) == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
     try {
         g_templates = common_chat_templates_init(g_model, "");
     } catch (const std::exception & e) {
@@ -409,33 +413,70 @@ static jbyteArray generate_impl(
     int n_generated = 0;
     llama_pos pos = n_prompt;
     common_batch batch(g_ctx);
+    // Copy ahead: a corrected text repeats most of the input. When the last tokens occurred before, the
+    // tokens that followed them are guessed and computed together with the last one, which is faster than one
+    // after the other. Every token is still chosen by the model: a guess it doesn't choose is taken back.
+    const bool copy_ahead = g_can_rewind && thinking != JNI_TRUE;
+    constexpr size_t MAX_GUESS = 16;
+    size_t guess_size = MAX_GUESS;
+    int n_guessed = 0;
+    int n_copied = 0;
     const auto gen_start = std::chrono::steady_clock::now();
     bool stopped = false;
-    while (n_generated < n_predict && !stopped) {
+    // chosen by the model, not in the output yet; all but the last are already in the context
+    std::vector<llama_token> chosen = { common_sampler_sample(sampler.get(), g_ctx, -1) };
+    common_sampler_accept(sampler.get(), chosen[0], true);
+    while (true) {
         if (g_cancel.load()) { g_error = "cancelled"; break; }
-        const llama_token token = common_sampler_sample(sampler.get(), g_ctx, -1);
-        common_sampler_accept(sampler.get(), token, true);
-        if (llama_vocab_is_eog(vocab, token)) break;
-        n_generated++;
-        output += common_token_to_piece(g_ctx, token, false);
-        if (session) chat_output.append(common_token_to_piece(g_ctx, token, sampling.preserved_tokens.count(token) > 0), token);
-        for (const auto & stop : stops) {
-            // only the end can contain a new match
-            const size_t from = output.size() > stop.size() + 64 ? output.size() - stop.size() - 64 : 0;
-            const size_t found = output.find(stop, from);
-            if (found != std::string::npos) {
-                output.resize(found);
-                stopped = true;
-                break;
+        for (const llama_token token : chosen) {
+            if (llama_vocab_is_eog(vocab, token)) { stopped = true; break; }
+            n_generated++;
+            output += common_token_to_piece(g_ctx, token, false);
+            if (session) chat_output.append(common_token_to_piece(g_ctx, token, sampling.preserved_tokens.count(token) > 0), token);
+            for (const auto & stop : stops) {
+                // only the end can contain a new match
+                const size_t from = output.size() > stop.size() + 64 ? output.size() - stop.size() - 64 : 0;
+                const size_t found = output.find(stop, from);
+                if (found != std::string::npos) {
+                    output.resize(found);
+                    stopped = true;
+                    break;
+                }
             }
+            if (stopped) break;
         }
         if (stopped || n_generated >= n_predict) break;
+
+        const llama_token last = chosen.back();
+        llama_tokens guess;
+        if (copy_ahead) {
+            guess = common_ngram_simple_draft({3, MAX_GUESS}, tokens, last);
+            // never more tokens than may still be generated, so they also fit into the context
+            guess.resize(std::min({guess.size(), guess_size, static_cast<size_t>(n_predict - n_generated - 1)}));
+        }
         batch.clear();
-        batch.add(token, pos++, 0, true);
+        batch.add(last, pos, 0, true);
+        for (size_t i = 0; i < guess.size(); i++) batch.add(guess[i], pos + 1 + static_cast<llama_pos>(i), 0, true);
         if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             if (!g_cancel.load()) g_error = "decoding failed after " + std::to_string(n_generated) + " tokens";
             else g_error = "cancelled";
             break;
+        }
+        // the guessed tokens the model chose too, and one more
+        chosen = common_sampler_sample_and_accept_n(sampler.get(), g_ctx, guess);
+        const size_t n_accepted = chosen.size() - 1;
+        pos += static_cast<llama_pos>(chosen.size());
+        if (n_accepted < guess.size() && !llama_memory_seq_rm(llama_get_memory(g_ctx), 0, pos, -1)) {
+            g_error = "the model could not take back tokens";
+            break;
+        }
+        tokens.push_back(last);
+        tokens.insert(tokens.end(), chosen.begin(), chosen.end() - 1);
+        if (!guess.empty()) {
+            n_guessed += static_cast<int>(guess.size());
+            n_copied += static_cast<int>(n_accepted);
+            // short guesses while they are wrong, long ones while the text is copied
+            guess_size = std::min(MAX_GUESS, 2 * n_accepted + 2);
         }
     }
     const double gen_ms = ms_since(gen_start);
@@ -468,9 +509,9 @@ static jbyteArray generate_impl(
     }
 
     char stats[320];
-    snprintf(stats, sizeof(stats), "prompt %d tokens %.0f ms (%.1f t/s), generated %d tokens %.0f ms (%.1f t/s), template %s, cores %s",
+    snprintf(stats, sizeof(stats), "prompt %d tokens %.0f ms (%.1f t/s), generated %d tokens %.0f ms (%.1f t/s), copied %d of %d guessed, template %s, cores %s",
              n_prompt, prompt_ms, prompt_ms > 0 ? n_prompt * 1000.0 / prompt_ms : 0.0,
-             n_generated, gen_ms, gen_ms > 0 ? n_generated * 1000.0 / gen_ms : 0.0, used_template ? "yes" : "no",
+             n_generated, gen_ms, gen_ms > 0 ? n_generated * 1000.0 / gen_ms : 0.0, n_copied, n_guessed, used_template ? "yes" : "no",
              g_cores.empty() ? "system" : g_cores.c_str());
     g_stats = stats;
     LOGI("%s", stats);
