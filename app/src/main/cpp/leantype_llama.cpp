@@ -45,6 +45,7 @@ common_chat_templates_ptr g_templates;
 int g_n_batch = 512;
 bool g_can_rewind = false; // the model can take back its last tokens (recurrent and hybrid models can't)
 std::atomic<bool> g_cancel{false};
+std::vector<llama_token> g_context_tokens; // what the context holds after the last generation, empty if unknown
 std::string g_error;
 std::string g_stats;
 std::string g_reasoning; // what the model thought in the last generation, only when thinking was on
@@ -162,6 +163,7 @@ void attach_fast_threads(int n_threads) {
 
 void unload_locked() {
     g_templates.reset();
+    g_context_tokens.clear();
     if (g_ctx != nullptr) { llama_free(g_ctx); g_ctx = nullptr; }
     // after the context, which used it
     if (g_threadpool != nullptr && g_threadpool_free != nullptr) g_threadpool_free(g_threadpool);
@@ -176,14 +178,18 @@ std::string last_log_error() {
     return g_last_log_error;
 }
 
-// decodes tokens starting at position pos, logits only for the last one
-bool decode(const std::vector<llama_token> & tokens, llama_pos pos) {
+// decodes the tokens from index start on (index = position), logits only for the last one
+bool decode(const std::vector<llama_token> & tokens, size_t start) {
     common_batch batch(g_ctx);
-    for (size_t i = 0; i < tokens.size(); i += g_n_batch) {
-        const size_t n = std::min(tokens.size() - i, static_cast<size_t>(g_n_batch));
+    const size_t n_batch = static_cast<size_t>(g_n_batch);
+    size_t n = 0;
+    for (size_t i = start; i < tokens.size(); i += n) {
+        // batches end at multiples of the batch size: the attention size is padded, so a batch reaching a little
+        // further is slower
+        n = std::min(tokens.size() - i, n_batch - i % n_batch);
         batch.clear();
         for (size_t j = 0; j < n; j++) {
-            batch.add(tokens[i + j], pos + static_cast<llama_pos>(i + j), 0, i + j == tokens.size() - 1);
+            batch.add(tokens[i + j], static_cast<llama_pos>(i + j), 0, i + j == tokens.size() - 1);
         }
         const int result = llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (result != 0) {
@@ -388,9 +394,22 @@ static jbyteArray generate_impl(
     }
     n_predict = std::min(n_predict, n_ctx - n_prompt - 1);
 
-    llama_memory_clear(llama_get_memory(g_ctx), true);
+    // The instructions are the same in most requests: keep what the context already holds of this prompt, and
+    // read only the rest. The last token is always read, the answer starts from its result.
+    llama_memory_t memory = llama_get_memory(g_ctx);
+    std::vector<llama_token> held;
+    held.swap(g_context_tokens); // known again only when this generation succeeds
+    size_t n_kept = 0;
+    while (n_kept < held.size() && n_kept + 1 < tokens.size() && held[n_kept] == tokens[n_kept]) n_kept++;
+    // a model with a sliding window (Gemma) can lose the start of a long text (not with swa_full, the default) and
+    // removing still succeeds, the answers would be wrong: then the smallest position is not 0
+    if (n_kept == 0 || !g_can_rewind || llama_memory_seq_pos_min(memory, 0) != 0
+            || !llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(n_kept), -1)) {
+        llama_memory_clear(memory, true);
+        n_kept = 0;
+    }
     const auto prompt_start = std::chrono::steady_clock::now();
-    if (!decode(tokens, 0)) return nullptr;
+    if (!decode(tokens, n_kept)) return nullptr;
     const double prompt_ms = ms_since(prompt_start);
 
     common_params_sampling sampling;
@@ -466,7 +485,7 @@ static jbyteArray generate_impl(
         chosen = common_sampler_sample_and_accept_n(sampler.get(), g_ctx, guess);
         const size_t n_accepted = chosen.size() - 1;
         pos += static_cast<llama_pos>(chosen.size());
-        if (n_accepted < guess.size() && !llama_memory_seq_rm(llama_get_memory(g_ctx), 0, pos, -1)) {
+        if (n_accepted < guess.size() && !llama_memory_seq_rm(memory, 0, pos, -1)) {
             g_error = "the model could not take back tokens";
             break;
         }
@@ -480,6 +499,7 @@ static jbyteArray generate_impl(
         }
     }
     const double gen_ms = ms_since(gen_start);
+    if (g_error.empty()) g_context_tokens = std::move(tokens);
     output.resize(output.size() - incomplete_utf8_tail(output));
 
     // the answer without the thoughts; the plain text as before if the chat format can't parse it
@@ -509,8 +529,8 @@ static jbyteArray generate_impl(
     }
 
     char stats[320];
-    snprintf(stats, sizeof(stats), "prompt %d tokens %.0f ms (%.1f t/s), generated %d tokens %.0f ms (%.1f t/s), copied %d of %d guessed, template %s, cores %s",
-             n_prompt, prompt_ms, prompt_ms > 0 ? n_prompt * 1000.0 / prompt_ms : 0.0,
+    snprintf(stats, sizeof(stats), "prompt %d tokens %.0f ms (%.1f t/s), kept %d of them, generated %d tokens %.0f ms (%.1f t/s), copied %d of %d guessed, template %s, cores %s",
+             n_prompt, prompt_ms, prompt_ms > 0 ? (n_prompt - n_kept) * 1000.0 / prompt_ms : 0.0, static_cast<int>(n_kept),
              n_generated, gen_ms, gen_ms > 0 ? n_generated * 1000.0 / gen_ms : 0.0, n_copied, n_guessed, used_template ? "yes" : "no",
              g_cores.empty() ? "system" : g_cores.c_str());
     g_stats = stats;
