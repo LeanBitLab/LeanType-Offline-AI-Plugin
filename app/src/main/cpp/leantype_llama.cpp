@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sched.h>
@@ -106,6 +107,7 @@ size_t incomplete_utf8_tail(const std::string & text) {
 
 // own threads on the fastest cores (see fast_cores)
 ggml_threadpool * g_threadpool = nullptr;
+ggml_threadpool * g_threadpool_batch = nullptr; // for several tokens at once (reading), if it has more threads
 decltype(ggml_threadpool_free) * g_threadpool_free = nullptr;
 std::string g_cores; // which cores compute, for the stats: "7,4,5,6 of 0-7"
 
@@ -143,6 +145,43 @@ std::vector<int> fast_cores(int n, std::string & desc) {
     return chosen;
 }
 
+/**
+ * Threads for reading the prompt, at least [n_threads]. [capacities] and [khz] are the speeds of the cores as Android
+ * reports them. All threads get the same share of the work, so n threads are as fast as n times the slowest of them.
+ * Two cores stay free: with a thread on every core, reading was 5 times slower while other apps were busy.
+ */
+int reading_threads(const std::vector<long> & capacities, const std::vector<long> & khz, int n_threads) {
+    const int n_cores = static_cast<int>(capacities.size());
+    if (n_cores < n_threads || khz.size() != capacities.size()) return n_threads;
+    const auto differ = [](const std::vector<long> & v) { return std::adjacent_find(v.begin(), v.end(), std::not_equal_to<>()) != v.end(); };
+    if (!differ(capacities) && differ(khz)) return n_threads; // the same default for every core, says nothing
+    const auto speed = [&](int n) { return n * *std::min_element(capacities.begin(), capacities.begin() + n); };
+    int best = n_threads;
+    for (int n = n_threads + 1; n <= n_cores - 2; n++) if (speed(n) > speed(best)) best = n;
+    // more threads wait more for each other, so only for a clear gain
+    return speed(best) * 10 > speed(n_threads) * 12 ? best : n_threads;
+}
+
+/** A value of each core from /sys/devices/system/cpu/cpuN/, empty if one is missing */
+std::vector<long> core_values(const std::vector<int> & cores, const std::string & name) {
+    std::vector<long> values;
+    for (int core : cores) {
+        long value = 0;
+        std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(core) + "/" + name);
+        file >> value;
+        if (value <= 0) return {};
+        values.push_back(value);
+    }
+    return values;
+}
+
+/** Gives the calling thread its cores back: ggml pins it to those of a pool, but it does other work of the app too */
+struct KeepOwnCores {
+    cpu_set_t cores;
+    bool known = sched_getaffinity(0, sizeof(cores), &cores) == 0;
+    ~KeepOwnCores() { if (known) sched_setaffinity(0, sizeof(cores), &cores); }
+};
+
 /** Threads of llama.cpp only on the fastest cores; without it the system places them */
 void attach_fast_threads(int n_threads) {
     std::vector<int> cores = fast_cores(n_threads, g_cores);
@@ -152,12 +191,25 @@ void attach_fast_threads(int n_threads) {
     auto * new_fn = reg ? (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new") : nullptr;
     g_threadpool_free = reg ? (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free") : nullptr;
     if (new_fn == nullptr || g_threadpool_free == nullptr) { LOGW("no thread pool in the CPU backend"); return; }
-    ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
-    for (int core : cores) params.cpumask[core] = true;
-    params.strict_cpu = false; // all threads may use all chosen cores
-    g_threadpool = new_fn(&params);
+    auto new_pool = [&](int n, const std::vector<int> & pool_cores) {
+        ggml_threadpool_params params = ggml_threadpool_params_default(n);
+        for (int core : pool_cores) params.cpumask[core] = true;
+        params.strict_cpu = false; // all threads may use all chosen cores
+        return new_fn(&params);
+    };
+    std::string reading_desc;
+    const std::vector<int> all = fast_cores(GGML_MAX_N_THREADS, reading_desc);
+    const int n_reading = reading_threads(core_values(all, "cpu_capacity"), core_values(all, "cpufreq/cpuinfo_max_freq"), n_threads);
+    const std::vector<int> reading_cores = fast_cores(n_reading, reading_desc);
+    KeepOwnCores keep_own_cores;
+    if (n_reading > n_threads && static_cast<int>(reading_cores.size()) == n_reading) g_threadpool_batch = new_pool(n_reading, reading_cores);
+    g_threadpool = new_pool(n_threads, cores);
     if (g_threadpool == nullptr) { LOGW("thread pool not created"); return; }
-    llama_attach_threadpool(g_ctx, g_threadpool, nullptr);
+    if (g_threadpool_batch != nullptr) {
+        llama_set_n_threads(g_ctx, n_threads, n_reading);
+        g_cores += ", reading " + reading_desc;
+    }
+    llama_attach_threadpool(g_ctx, g_threadpool, g_threadpool_batch);
     LOGI("threads on cores %s", g_cores.c_str());
 }
 
@@ -167,7 +219,9 @@ void unload_locked() {
     if (g_ctx != nullptr) { llama_free(g_ctx); g_ctx = nullptr; }
     // after the context, which used it
     if (g_threadpool != nullptr && g_threadpool_free != nullptr) g_threadpool_free(g_threadpool);
+    if (g_threadpool_batch != nullptr && g_threadpool_free != nullptr) g_threadpool_free(g_threadpool_batch);
     g_threadpool = nullptr;
+    g_threadpool_batch = nullptr;
     g_cores.clear();
     if (g_model != nullptr) { llama_model_free(g_model); g_model = nullptr; }
     if (g_model_file != nullptr) { fclose(g_model_file); g_model_file = nullptr; }
@@ -604,6 +658,7 @@ Java_helium314_keyboard_ai_plugin_LlamaNative_nativeGenerate(
         JNIEnv * env, jclass, jbyteArray jprompt, jbyteArray jsystem, jbyteArray juser, jboolean thinking,
         jint max_tokens, jfloat temperature, jfloat top_p, jint top_k, jfloat min_p, jobjectArray jstops) {
     try {
+        KeepOwnCores keep_own_cores;
         return generate_impl(env, jprompt, jsystem, juser, thinking, max_tokens, temperature, top_p, top_k, min_p, jstops);
     } catch (...) {
         // not the message: it can contain generated text (e.g. grammar errors)
